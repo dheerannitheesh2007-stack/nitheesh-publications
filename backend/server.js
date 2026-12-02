@@ -49,10 +49,17 @@ app.use(
   })
 );
 
-const allowedOrigins = env.clientUrl
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
+const allowedOrigins = [
+  ...env.clientUrl
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean),
+  process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+  process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : '',
+  process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : '',
+].filter(Boolean);
 
 const VERCEL_PROJECT_ORIGIN_REGEX = /^https:\/\/nitheesh-publications(-[a-z0-9-]+)?\.vercel\.app$/i;
 
