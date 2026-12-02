@@ -1,8 +1,13 @@
 import bcrypt from 'bcryptjs';
 import readline from 'readline/promises';
 import { stdin as input, stdout as output } from 'process';
-import { connectDatabase, disconnectDatabase } from '../config/db.js';
-import { User } from '../models/index.js';
+import {
+  connectDatabase,
+  disconnectDatabase,
+  generateUuid,
+  nowIso,
+  query,
+} from '../config/db.js';
 
 const STRONG_PASSWORD_REGEX =
   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*(),.?":{}|<>_\-\\[\]/~`+=;]).{8,72}$/;
@@ -29,18 +34,18 @@ async function seedAdmin() {
   const dbResult = await connectDatabase();
   if (!dbResult.connected) {
     console.error(
-      'Cannot seed admin: MongoDB is not connected. Set MONGODB_URI in backend/.env.'
+      'Cannot seed admin: Turso / SQLite is not connected. Set TURSO_DATABASE_URL in backend/.env.'
     );
     process.exit(1);
   }
 
   try {
-    const existing = await User.findOne({ role: 'admin' })
-      .select('_id username email')
-      .lean();
-    if (existing && !shouldUpdate) {
+    const existing = await query(
+      `SELECT id, username, email FROM users WHERE role = 'admin' LIMIT 1`
+    );
+    if (existing.rows[0] && !shouldUpdate) {
       console.log(
-        `Admin account already exists (${existing.email || existing.username}). Skipping seed.`
+        `Admin account already exists (${existing.rows[0].email || existing.rows[0].username}). Skipping seed.`
       );
       return;
     }
@@ -61,37 +66,46 @@ async function seedAdmin() {
     }
 
     const passwordHash = await bcrypt.hash(cleanPassword, 12);
+    const ts = nowIso();
 
-    if (existing && shouldUpdate) {
-      const updated = await User.findByIdAndUpdate(
-        existing._id,
-        {
-          $set: {
-            name: name.trim(),
-            username: username.trim().toLowerCase(),
-            email: email.trim().toLowerCase(),
-            passwordHash,
-          },
-        },
-        { new: true }
+    if (existing.rows[0] && shouldUpdate) {
+      const { rows } = await query(
+        `UPDATE users
+         SET name = ?, username = ?, email = ?, password_hash = ?, updated_at = ?
+         WHERE id = ?
+         RETURNING username, email`,
+        [
+          name.trim(),
+          username.trim().toLowerCase(),
+          email.trim().toLowerCase(),
+          passwordHash,
+          ts,
+          existing.rows[0].id,
+        ]
       );
       console.log(
-        `✓ Admin credentials updated successfully: ${updated.username} (${updated.email})`
+        `✓ Admin credentials updated successfully: ${rows[0].username} (${rows[0].email})`
       );
       return;
     }
 
-    const created = await User.create({
-      name: name.trim(),
-      username: username.trim().toLowerCase(),
-      email: email.trim().toLowerCase(),
-      passwordHash,
-      role: 'admin',
-      status: 'active',
-    });
+    const { rows } = await query(
+      `INSERT INTO users (id, name, username, email, password_hash, role, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'admin', 'active', ?, ?)
+       RETURNING username, email`,
+      [
+        generateUuid(),
+        name.trim(),
+        username.trim().toLowerCase(),
+        email.trim().toLowerCase(),
+        passwordHash,
+        ts,
+        ts,
+      ]
+    );
 
     console.log(
-      `✓ Initial admin created successfully: ${created.username} (${created.email})`
+      `✓ Initial admin created successfully: ${rows[0].username} (${rows[0].email})`
     );
   } finally {
     await disconnectDatabase();

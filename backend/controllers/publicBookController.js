@@ -1,7 +1,5 @@
-import { isValidUuid } from '../config/db.js';
-import { Book, Like } from '../models/index.js';
+import { isValidUuid, query } from '../config/db.js';
 import { attachEditionsToBooks } from '../services/bookQueryService.js';
-import { caseInsensitiveContainsRegex } from '../utils/regex.js';
 import { isCeremonyPendingLaunch } from './ceremonyController.js';
 
 export async function listPublishedBooks(req, res, next) {
@@ -29,32 +27,49 @@ export async function listPublishedBooks(req, res, next) {
       sort = 'newest',
     } = req.query;
 
-    const filter = { status: 'published' };
+    const conditions = [`b.status = 'published'`];
+    const params = [];
+
     if (category.trim()) {
-      filter.category = category.trim();
+      params.push(category.trim());
+      conditions.push(`b.category = ?`);
     }
     if (['English', 'Tamil'].includes(language)) {
-      filter['editions.language'] = language;
+      params.push(language);
+      conditions.push(
+        `b.id IN (SELECT book_id FROM book_editions WHERE language = ?)`
+      );
     }
     if (search.trim()) {
-      const rx = caseInsensitiveContainsRegex(search);
-      filter.$or = [{ title: rx }, { author: rx }];
+      const pattern = `%${search.trim().toLowerCase()}%`;
+      params.push(pattern, pattern);
+      conditions.push(`(LOWER(b.title) LIKE ? OR LOWER(b.author) LIKE ?)`);
     }
 
-    let sortObj = { publicationDate: -1, createdAt: -1 };
+    let orderClause = 'b.publication_date DESC, b.created_at DESC';
     if (sort === 'most_downloaded') {
-      sortObj = { downloadCount: -1, createdAt: -1 };
+      orderClause = 'b.download_count DESC, b.created_at DESC';
     } else if (sort === 'highest_rated') {
-      sortObj = { averageRating: -1, reviewCount: -1, createdAt: -1 };
+      orderClause = 'b.average_rating DESC, b.review_count DESC, b.created_at DESC';
     }
 
+    const whereClause = `WHERE ${conditions.join(' AND ')}`;
     const offset = (pageNum - 1) * limitNum;
-    const [total, docs] = await Promise.all([
-      Book.countDocuments(filter),
-      Book.find(filter).sort(sortObj).skip(offset).limit(limitNum).lean(),
-    ]);
 
-    const books = await attachEditionsToBooks(docs, false);
+    const countRes = await query(
+      `SELECT COUNT(*) AS total FROM books b ${whereClause}`,
+      params
+    );
+    const total = Number(countRes.rows[0]?.total || 0);
+
+    const { rows } = await query(
+      `SELECT b.* FROM books b ${whereClause}
+       ORDER BY ${orderClause}
+       LIMIT ? OFFSET ?`,
+      [...params, limitNum, offset]
+    );
+
+    const books = await attachEditionsToBooks(rows, false);
 
     return res.json({
       success: true,
@@ -81,20 +96,24 @@ export async function getFeaturedBooks(req, res, next) {
       });
     }
 
-    const [featuredDocs, recentDocs] = await Promise.all([
-      Book.find({ status: 'published', featured: true })
-        .sort({ publicationDate: -1, createdAt: -1 })
-        .limit(6)
-        .lean(),
-      Book.find({ status: 'published' })
-        .sort({ publicationDate: -1, createdAt: -1 })
-        .limit(6)
-        .lean(),
+    const [featuredRes, recentRes] = await Promise.all([
+      query(
+        `SELECT * FROM books
+         WHERE status = 'published' AND featured = 1
+         ORDER BY publication_date DESC, created_at DESC
+         LIMIT 6`
+      ),
+      query(
+        `SELECT * FROM books
+         WHERE status = 'published'
+         ORDER BY publication_date DESC, created_at DESC
+         LIMIT 6`
+      ),
     ]);
 
     const [featuredBooks, recentBooks] = await Promise.all([
-      attachEditionsToBooks(featuredDocs, false),
-      attachEditionsToBooks(recentDocs, false),
+      attachEditionsToBooks(featuredRes.rows, false),
+      attachEditionsToBooks(recentRes.rows, false),
     ]);
 
     return res.json({
@@ -112,32 +131,38 @@ export async function findPublishedBookRow(idOrSlug) {
     return null;
   }
   if (isValidUuid(idOrSlug)) {
-    return Book.findOne({ _id: idOrSlug, status: 'published' }).lean();
+    const { rows } = await query(
+      `SELECT * FROM books WHERE id = ? AND status = 'published' LIMIT 1`,
+      [idOrSlug]
+    );
+    return rows[0] || null;
   }
-  return Book.findOne({ slug: idOrSlug, status: 'published' }).lean();
+  const { rows } = await query(
+    `SELECT * FROM books WHERE slug = ? AND status = 'published' LIMIT 1`,
+    [idOrSlug]
+  );
+  return rows[0] || null;
 }
 
 export async function getPublishedBookDetails(req, res, next) {
   try {
-    const doc = await findPublishedBookRow(req.params.id);
-    if (!doc) {
+    const row = await findPublishedBookRow(req.params.id);
+    if (!row) {
       return res.status(404).json({
         success: false,
         message: 'Book not found or not currently published.',
       });
     }
 
-    const [book] = await attachEditionsToBooks([doc], false);
+    const [book] = await attachEditionsToBooks([row], false);
 
     let likedByMe = false;
     if (req.user?.role === 'reader') {
-      const likeCheck = await Like.findOne({
-        bookId: book._id,
-        readerId: req.user._id,
-      })
-        .select('_id')
-        .lean();
-      likedByMe = Boolean(likeCheck);
+      const likeCheck = await query(
+        'SELECT 1 FROM likes WHERE book_id = ? AND reader_id = ? LIMIT 1',
+        [book._id, req.user._id]
+      );
+      likedByMe = likeCheck.rows.length > 0;
     }
 
     return res.json({
@@ -154,15 +179,15 @@ export async function getPublishedBookDetails(req, res, next) {
 
 export async function getBookEditions(req, res, next) {
   try {
-    const doc = await findPublishedBookRow(req.params.id);
-    if (!doc) {
+    const row = await findPublishedBookRow(req.params.id);
+    if (!row) {
       return res.status(404).json({
         success: false,
         message: 'Book not found or not currently published.',
       });
     }
 
-    const [book] = await attachEditionsToBooks([doc], false);
+    const [book] = await attachEditionsToBooks([row], false);
     return res.json({
       success: true,
       title: book.title,

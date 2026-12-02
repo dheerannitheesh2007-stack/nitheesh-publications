@@ -3,5 +3,6 @@ node_modules/
 .env.local
 .pgdata/
 .mongodata.json
+local.db*
 uploads/
 *.log

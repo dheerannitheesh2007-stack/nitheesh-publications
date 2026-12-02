@@ -1,6 +1,11 @@
 import bcrypt from 'bcryptjs';
+import {
+  generateUuid,
+  isUniqueConstraintError,
+  nowIso,
+  query,
+} from '../config/db.js';
 import env from '../config/env.js';
-import { User } from '../models/index.js';
 import {
   clearAuthCookies,
   issueCsrfCookie,
@@ -20,8 +25,10 @@ export async function registerReader(req, res, next) {
     const { name, mobile, district, state, password } = req.body;
     const cleanMobile = mobile.trim();
 
-    const existing = await User.findOne({ mobile: cleanMobile }).select('_id').lean();
-    if (existing) {
+    const existing = await query('SELECT id FROM users WHERE mobile = ? LIMIT 1', [
+      cleanMobile,
+    ]);
+    if (existing.rows.length > 0) {
       return res.status(409).json({
         success: false,
         message: 'An account with this mobile number is already registered.',
@@ -29,26 +36,25 @@ export async function registerReader(req, res, next) {
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
+    const id = generateUuid();
+    const ts = nowIso();
 
     // Role is strictly forced to 'reader'
-    const created = await User.create({
-      name: name.trim(),
-      mobile: cleanMobile,
-      district: district.trim(),
-      state: state.trim(),
-      passwordHash,
-      role: 'reader',
-      status: 'active',
-    });
+    const { rows } = await query(
+      `INSERT INTO users (id, name, mobile, district, state, password_hash, role, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'reader', 'active', ?, ?)
+       RETURNING *`,
+      [id, name.trim(), cleanMobile, district.trim(), state.trim(), passwordHash, ts, ts]
+    );
 
-    const user = mapUserRow(created);
+    const user = mapUserRow(rows[0]);
     return res.status(201).json({
       success: true,
       message: 'Registration successful! You can now log in with your mobile number.',
       user: sanitizeUser(user),
     });
   } catch (error) {
-    if (error?.code === 11000) {
+    if (isUniqueConstraintError(error)) {
       return res.status(409).json({
         success: false,
         message: 'An account with this mobile number is already registered.',
@@ -63,26 +69,27 @@ export async function loginReader(req, res, next) {
     const cleanMobile = req.body.mobile.trim();
     const { password } = req.body;
 
-    const userDoc = await User.findOne({
-      mobile: cleanMobile,
-      role: 'reader',
-    }).lean();
+    const { rows } = await query(
+      `SELECT * FROM users WHERE mobile = ? AND role = 'reader' LIMIT 1`,
+      [cleanMobile]
+    );
+    const userRow = rows[0];
 
-    if (!userDoc) {
+    if (!userRow) {
       return res.status(401).json({
         success: false,
         message: 'Invalid mobile number or password.',
       });
     }
 
-    if (userDoc.status === 'suspended') {
+    if (userRow.status === 'suspended') {
       return res.status(403).json({
         success: false,
         message: 'Your reader account has been suspended. Please contact support.',
       });
     }
 
-    const isPasswordValid = await bcrypt.compare(password, userDoc.passwordHash);
+    const isPasswordValid = await bcrypt.compare(password, userRow.password_hash);
     if (!isPasswordValid) {
       return res.status(401).json({
         success: false,
@@ -90,7 +97,7 @@ export async function loginReader(req, res, next) {
       });
     }
 
-    const user = mapUserRow(userDoc);
+    const user = mapUserRow(userRow);
     const token = signAuthToken(
       { sub: user._id, role: user.role },
       env.jwtExpiresIn
@@ -134,16 +141,19 @@ export async function getMe(req, res) {
 export async function changePassword(req, res, next) {
   try {
     const { currentPassword, newPassword } = req.body;
-    const userDoc = await User.findById(req.user._id).lean();
+    const { rows } = await query('SELECT * FROM users WHERE id = ? LIMIT 1', [
+      req.user._id,
+    ]);
+    const userRow = rows[0];
 
-    if (!userDoc) {
+    if (!userRow) {
       return res.status(404).json({
         success: false,
         message: 'Account not found.',
       });
     }
 
-    const isMatch = await bcrypt.compare(currentPassword, userDoc.passwordHash);
+    const isMatch = await bcrypt.compare(currentPassword, userRow.password_hash);
     if (!isMatch) {
       return res.status(400).json({
         success: false,
@@ -151,7 +161,7 @@ export async function changePassword(req, res, next) {
       });
     }
 
-    const isSame = await bcrypt.compare(newPassword, userDoc.passwordHash);
+    const isSame = await bcrypt.compare(newPassword, userRow.password_hash);
     if (isSame) {
       return res.status(400).json({
         success: false,
@@ -160,9 +170,11 @@ export async function changePassword(req, res, next) {
     }
 
     const nextHash = await bcrypt.hash(newPassword, 12);
-    await User.findByIdAndUpdate(req.user._id, {
-      $set: { passwordHash: nextHash },
-    });
+    await query('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
+      nextHash,
+      nowIso(),
+      req.user._id,
+    ]);
 
     return res.status(200).json({
       success: true,

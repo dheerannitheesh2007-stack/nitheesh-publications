@@ -13,9 +13,9 @@ A full-stack online book publishing platform featuring a public reader website, 
 
 - **Frontend:** React 19, Vite, Tailwind CSS v4, React Router, Axios, Lucide React
 - **Backend:** Node.js, Express.js, JWT (HTTP-only cookies + double-submit CSRF), bcryptjs, express-rate-limit, express-validator, Multer
-- **Database:** MongoDB Atlas (`mongoose` with schemas in [models](file:///e:/book/backend/models/index.js))
+- **Database:** Turso Cloud SQLite (`@libsql/client`, schema in [schema.sql](file:///e:/book/backend/config/schema.sql))
 - **Cloud Storage:** Cloudinary (Book cover images + independent English & Tamil PDF editions)
-- **Hosting Targets:** Vercel (Frontend) + Render (Backend) + MongoDB Atlas
+- **Hosting Targets:** Vercel (`Services` deploying both Frontend & Backend) + Turso SQLite
 
 ---
 
@@ -27,7 +27,7 @@ cd backend
 cp .env.example .env
 ```
 Fill in:
-- `MONGODB_URI` — Your MongoDB Atlas connection string (`mongodb+srv://...`, leave blank locally for the offline local fallback store)
+- `TURSO_DATABASE_URL` & `TURSO_AUTH_TOKEN` — Optional locally (leave blank to use `backend/local.db` SQLite automatically; Vercel **Storage -> Turso** injects both automatically in production)
 - `JWT_SECRET` — Strong random secret (64+ characters recommended)
 - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET`
 - `CLIENT_URL=http://localhost:5173`
@@ -67,22 +67,19 @@ npm run build
 
 ---
 
-## Production Deployment Guide (Vercel + Render + MongoDB Atlas + Cloudinary)
+## Production Deployment Guide (Vercel + Turso Cloud SQLite + Cloudinary)
 
-### 1. MongoDB Atlas Database (`https://cloud.mongodb.com`)
-1. Create a free M0 cluster on **MongoDB Atlas** and allow Network Access (`0.0.0.0/0` for Render/cloud hosts).
-2. Create a database user and copy your `MONGODB_URI` connection string (`mongodb+srv://...`).
-3. On first backend startup, [db.js](file:///e:/book/backend/config/db.js) automatically creates indexes, seeds the 9 default categories, initializes the launch ceremony document, and bootstraps the initial admin if `ADMIN_SEED_*` environment variables are set.
+### 1. Import Project on Vercel (`Services`)
+1. Import this repository on Vercel keeping Root Directory `./` and Preset `Services` (configured via root [vercel.json](file:///e:/book/vercel.json)).
+2. Under **Storage -> Create Database -> Turso**, create & connect a free Turso database — Vercel injects `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` automatically.
+3. Add `NODE_ENV=production`, `JWT_SECRET` (32+ chars), `ADMIN_SEED_*`, and `CLOUDINARY_*` environment variables, then Redeploy.
 
 ### 2. Cloudinary
 1. Create a Cloudinary account and note `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
 
-### 3. Backend on Render
-1. Create a Web Service with Root Directory `backend` (or use `backend/render.yaml`).
-2. Build Command: `npm install`, Start Command: `npm start`.
-3. Set Environment Variables (`NODE_ENV=production`, `MONGODB_URI`, `JWT_SECRET`, `CLIENT_URL=https://<your-vercel-domain>`, `CLOUDINARY_*`, and `ADMIN_SEED_*`).
-4. Verify `GET https://<your-render-url>/api/health` returns `"database":{"engine":"MongoDB Atlas","connected":true}`.
-5. Or run `npm run seed:admin` once locally with your `MONGODB_URI` to create your administrator account.
+### 3. Verify Health & Admin Login
+1. Open `GET https://<your-vercel-url>/api/health` and confirm `"database":{"engine":"Turso SQLite","connected":true}`.
+2. Open `/admin/login` and sign in using your `ADMIN_SEED_USERNAME` / `ADMIN_SEED_EMAIL` and `ADMIN_SEED_PASSWORD`.
 
 ### 4. Frontend on Vercel
 1. Import the repository on Vercel with Root Directory `frontend` (`frontend/vercel.json` handles SPA routing).

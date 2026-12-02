@@ -12,6 +12,7 @@ dist/
 # Local database stores & runtime uploads
 backend/.pgdata/
 backend/.mongodata.json
+backend/local.db*
 backend/uploads/
 
 # Logs & OS artifacts

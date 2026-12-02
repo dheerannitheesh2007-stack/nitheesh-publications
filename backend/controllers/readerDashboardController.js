@@ -1,4 +1,4 @@
-import { Book, Download, Like, Review, User } from '../models/index.js';
+import { nowIso, query } from '../config/db.js';
 import { attachEditionsToBooks } from '../services/bookQueryService.js';
 import { mapUserRow } from '../utils/mappers.js';
 import { sanitizeUser } from '../utils/sanitizeUser.js';
@@ -14,19 +14,15 @@ export async function updateReaderProfile(req, res, next) {
   try {
     const { name, district, state } = req.body;
 
-    const updatedDoc = await User.findByIdAndUpdate(
-      req.user._id,
-      {
-        $set: {
-          name: name.trim(),
-          district: district.trim(),
-          state: state.trim(),
-        },
-      },
-      { new: true }
+    const { rows } = await query(
+      `UPDATE users
+       SET name = ?, district = ?, state = ?, updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
+      [name.trim(), district.trim(), state.trim(), nowIso(), req.user._id]
     );
 
-    const updated = mapUserRow(updatedDoc);
+    const updated = mapUserRow(rows[0]);
     return res.json({
       success: true,
       message: 'Profile updated successfully.',
@@ -43,43 +39,39 @@ export async function getReaderDownloads(req, res, next) {
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
     const offset = (page - 1) * limit;
 
-    const [dlDocs, total] = await Promise.all([
-      Download.find({ readerId: req.user._id })
-        .sort({ downloadedAt: -1 })
-        .skip(offset)
-        .limit(limit)
-        .lean(),
-      Download.countDocuments({ readerId: req.user._id }),
+    const [rowsRes, countRes] = await Promise.all([
+      query(
+        `SELECT d.*, b.title, b.slug, b.author, b.category, b.cover_image_url, b.status AS book_status
+         FROM downloads d
+         JOIN books b ON b.id = d.book_id
+         WHERE d.reader_id = ?
+         ORDER BY d.downloaded_at DESC
+         LIMIT ? OFFSET ?`,
+        [req.user._id, limit, offset]
+      ),
+      query('SELECT COUNT(*) AS total FROM downloads WHERE reader_id = ?', [
+        req.user._id,
+      ]),
     ]);
 
-    const bookIds = [...new Set(dlDocs.map((d) => d.bookId).filter(Boolean))];
-    const bookDocs = bookIds.length
-      ? await Book.find({ _id: { $in: bookIds } }).lean()
-      : [];
-    const bookMap = new Map(bookDocs.map((b) => [b._id, b]));
+    const downloads = rowsRes.rows.map((r) => ({
+      _id: r.id,
+      id: r.id,
+      language: r.language,
+      downloadedAt: r.downloaded_at,
+      bookId: {
+        _id: r.book_id,
+        id: r.book_id,
+        title: r.title,
+        slug: r.slug,
+        author: r.author,
+        category: r.category,
+        coverImage: { url: r.cover_image_url || '' },
+        status: r.book_status,
+      },
+    }));
 
-    const downloads = dlDocs.map((d) => {
-      const b = bookMap.get(d.bookId);
-      return {
-        _id: d._id,
-        id: d._id,
-        language: d.language,
-        downloadedAt: d.downloadedAt,
-        bookId: b
-          ? {
-              _id: b._id,
-              id: b._id,
-              title: b.title,
-              slug: b.slug,
-              author: b.author,
-              category: b.category,
-              coverImage: { url: b.coverImage?.url || '' },
-              status: b.status,
-            }
-          : null,
-      };
-    });
-
+    const total = Number(countRes.rows[0]?.total || 0);
     return res.json({
       success: true,
       downloads,
@@ -97,38 +89,32 @@ export async function getReaderDownloads(req, res, next) {
 
 export async function getReaderReviews(req, res, next) {
   try {
-    const reviewDocs = await Review.find({ readerId: req.user._id })
-      .sort({ createdAt: -1 })
-      .lean();
+    const { rows } = await query(
+      `SELECT r.*, b.title, b.slug, b.author, b.cover_image_url, b.status AS book_status
+       FROM reviews r
+       JOIN books b ON b.id = r.book_id
+       WHERE r.reader_id = ?
+       ORDER BY r.created_at DESC`,
+      [req.user._id]
+    );
 
-    const bookIds = [...new Set(reviewDocs.map((r) => r.bookId).filter(Boolean))];
-    const bookDocs = bookIds.length
-      ? await Book.find({ _id: { $in: bookIds } }).lean()
-      : [];
-    const bookMap = new Map(bookDocs.map((b) => [b._id, b]));
-
-    const reviews = reviewDocs.map((r) => {
-      const b = bookMap.get(r.bookId);
-      return {
-        _id: r._id,
-        id: r._id,
-        rating: Number(r.rating),
-        reviewText: r.reviewText,
-        status: r.status,
-        createdAt: r.createdAt,
-        bookId: b
-          ? {
-              _id: b._id,
-              id: b._id,
-              title: b.title,
-              slug: b.slug,
-              author: b.author,
-              coverImage: { url: b.coverImage?.url || '' },
-              status: b.status,
-            }
-          : null,
-      };
-    });
+    const reviews = rows.map((r) => ({
+      _id: r.id,
+      id: r.id,
+      rating: Number(r.rating),
+      reviewText: r.review_text,
+      status: r.status,
+      createdAt: r.created_at,
+      bookId: {
+        _id: r.book_id,
+        id: r.book_id,
+        title: r.title,
+        slug: r.slug,
+        author: r.author,
+        coverImage: { url: r.cover_image_url || '' },
+        status: r.book_status,
+      },
+    }));
 
     return res.json({
       success: true,
@@ -141,25 +127,20 @@ export async function getReaderReviews(req, res, next) {
 
 export async function getReaderLikes(req, res, next) {
   try {
-    const likeDocs = await Like.find({ readerId: req.user._id })
-      .sort({ createdAt: -1 })
-      .lean();
+    const { rows } = await query(
+      `SELECT l.created_at AS liked_at, b.*
+       FROM likes l
+       JOIN books b ON b.id = l.book_id
+       WHERE l.reader_id = ? AND b.status = 'published'
+       ORDER BY l.created_at DESC`,
+      [req.user._id]
+    );
 
-    const bookIds = [...new Set(likeDocs.map((l) => l.bookId).filter(Boolean))];
-    const publishedDocs = bookIds.length
-      ? await Book.find({ _id: { $in: bookIds }, status: 'published' }).lean()
-      : [];
-
-    const books = await attachEditionsToBooks(publishedDocs, false);
-    const bookMap = new Map(books.map((b) => [b._id, b]));
-
-    const likes = [];
-    for (const l of likeDocs) {
-      const book = bookMap.get(l.bookId);
-      if (book) {
-        likes.push({ likedAt: l.createdAt, book });
-      }
-    }
+    const books = await attachEditionsToBooks(rows, false);
+    const likes = books.map((book, idx) => ({
+      likedAt: rows[idx].liked_at,
+      book,
+    }));
 
     return res.json({
       success: true,

@@ -17,6 +17,7 @@
     "test:all": "node scripts/testPhase1.js && node scripts/testPhase2.js && node scripts/testPhase3.js && node scripts/testPhase4.js && node scripts/testPhase5.js && node scripts/testPhase6.js"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "bcryptjs": "^3.0.3",
     "cloudinary": "^2.11.0",
     "cookie-parser": "^1.4.7",
@@ -28,7 +29,6 @@
     "ffmpeg-static": "^5.3.0",
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^9.13.1",
     "morgan": "^1.10.0",
     "multer": "^2.5.0",
     "slugify": "^1.6.9"

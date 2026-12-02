@@ -1,5 +1,4 @@
-import { isValidUuid } from '../config/db.js';
-import { User } from '../models/index.js';
+import { isValidUuid, query } from '../config/db.js';
 import { AUTH_COOKIE_NAME, CSRF_COOKIE_NAME } from '../utils/cookies.js';
 import { verifyAuthToken } from '../utils/jwt.js';
 import { mapUserRow } from '../utils/mappers.js';
@@ -22,8 +21,10 @@ export async function authenticate(req, res, next) {
       });
     }
 
-    const userDoc = await User.findById(decoded.sub).lean();
-    const user = mapUserRow(userDoc);
+    const { rows } = await query('SELECT * FROM users WHERE id = ? LIMIT 1', [
+      decoded.sub,
+    ]);
+    const user = mapUserRow(rows[0]);
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -67,8 +68,10 @@ export async function optionalAuth(req, res, next) {
       req.user = null;
       return next();
     }
-    const userDoc = await User.findById(decoded.sub).lean();
-    const user = mapUserRow(userDoc);
+    const { rows } = await query('SELECT * FROM users WHERE id = ? LIMIT 1', [
+      decoded.sub,
+    ]);
+    const user = mapUserRow(rows[0]);
     if (user && user.status === 'active' && decoded.role === user.role) {
       req.user = user;
     } else {

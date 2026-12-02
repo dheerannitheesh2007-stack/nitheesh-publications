@@ -1,28 +1,32 @@
 import assert from 'node:assert/strict';
 import app from '../server.js';
-import { getRegisteredCollectionNames } from '../config/memoryStore.js';
-import { setupTestMongo } from './testDbHelper.js';
+import { query } from '../config/db.js';
+import { setupTestSqlite } from './testDbHelper.js';
 
 async function runPhase1Tests() {
-  console.log('--- Phase 1 Verification (MongoDB Atlas / Mongoose) ---');
-  const db = await setupTestMongo();
+  console.log('--- Phase 1 Verification (Turso / SQLite) ---');
+  const db = await setupTestSqlite();
 
-  const collectionNames = getRegisteredCollectionNames();
-  const expectedModels = [
-    'User',
-    'Category',
-    'Book',
-    'Review',
-    'Like',
-    'Download',
-    'Enquiry',
-    'ActiveSession',
-    'LaunchCeremony',
+  const tablesRes = await query(
+    `SELECT name FROM sqlite_master WHERE type = 'table'`
+  );
+  const tableNames = tablesRes.rows.map((r) => r.name);
+  const expectedTables = [
+    'users',
+    'categories',
+    'books',
+    'book_editions',
+    'reviews',
+    'likes',
+    'downloads',
+    'enquiries',
+    'active_sessions',
+    'launch_ceremony',
   ];
-  for (const name of expectedModels) {
-    assert(collectionNames.includes(name), `Missing MongoDB model: ${name}`);
+  for (const name of expectedTables) {
+    assert(tableNames.includes(name), `Missing SQLite table: ${name}`);
   }
-  console.log('✓ All 9 MongoDB models verified.');
+  console.log('✓ All 10 SQLite tables verified.');
 
   const server = app.listen(0);
   const address = server.address();
@@ -34,7 +38,7 @@ async function runPhase1Tests() {
     const body = await res.json();
     assert.equal(body.success, true);
     assert.equal(body.service, 'NITHEESH PUBLICATIONS API');
-    assert.equal(body.database.engine, 'MongoDB Atlas');
+    assert.equal(body.database.engine, 'Turso SQLite');
     assert.equal(body.database.connected, true);
     console.log('✓ GET /api/health verified:', JSON.stringify(body));
 

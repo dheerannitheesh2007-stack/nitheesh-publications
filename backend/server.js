@@ -133,7 +133,7 @@ app.use('/api', async (req, res, next) => {
     if (!result.connected && req.path !== '/health') {
       return res.status(503).json({
         success: false,
-        message: 'Database is not connected yet. Please check MongoDB Atlas configuration.',
+        message: 'Database is not connected yet. Please add Turso SQLite in Vercel Storage.',
       });
     }
   }

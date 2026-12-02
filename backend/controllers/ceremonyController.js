@@ -1,8 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { isValidUuid } from '../config/db.js';
-import { Book, LaunchCeremony } from '../models/index.js';
+import { isValidUuid, nowIso, query } from '../config/db.js';
 import { getBookWithEditionsById } from '../services/bookQueryService.js';
 import { generatePromoAssetsForCeremony } from '../services/promoGeneratorService.js';
 import {
@@ -40,9 +39,11 @@ function getPromoMediaSummary() {
 
 export async function isCeremonyPendingLaunch() {
   try {
-    const doc = await LaunchCeremony.findById(1).select('ribbonCut').lean();
-    if (!doc) return false;
-    return !Boolean(doc.ribbonCut);
+    const { rows } = await query(
+      'SELECT ribbon_cut FROM launch_ceremony WHERE id = 1 LIMIT 1'
+    );
+    if (!rows[0]) return false;
+    return !Boolean(rows[0].ribbon_cut);
   } catch {
     return false;
   }
@@ -52,36 +53,32 @@ const UPDATED_CEREMONY_NOTE =
   'We are happy to announce that Mrs. Kirthika Shivkumar is going to launch our first book.';
 
 export async function getOrCreateCeremonyRow() {
-  let doc = await LaunchCeremony.findOneAndUpdate(
-    { _id: 1 },
-    { $setOnInsert: { _id: 1 } },
-    { upsert: true, new: true }
+  await query(
+    `INSERT INTO launch_ceremony (id)
+     VALUES (1)
+     ON CONFLICT (id) DO NOTHING`
   );
-
-  const updates = {};
-  const note = doc.ceremonyNote || '';
-  if (
-    note.startsWith('We are happy to invite you to the ceremonial silk-ribbon') ||
-    note.startsWith('Join us for the ceremonial silk ribbon') ||
-    note === 'We are happy to announce that Kirthika Shivkumar is going to launch our first book.'
-  ) {
-    updates.ceremonyNote = UPDATED_CEREMONY_NOTE;
-  }
-
-  const trimmedGuest = String(doc.chiefGuestName || '').trim();
-  if (trimmedGuest === 'Kirthika Shivkumar' || trimmedGuest === 'Mrs.Kirthika Shivkumar') {
-    updates.chiefGuestName = 'Mrs. Kirthika Shivkumar';
-  }
-
-  if (Object.keys(updates).length > 0) {
-    doc = await LaunchCeremony.findByIdAndUpdate(
-      1,
-      { $set: updates },
-      { new: true }
-    );
-  }
-
-  return typeof doc.toObject === 'function' ? doc.toObject() : doc;
+  const ts = nowIso();
+  await query(
+    `UPDATE launch_ceremony
+     SET ceremony_note = ?,
+         updated_at = ?
+     WHERE id = 1
+       AND (ceremony_note LIKE 'We are happy to invite you to the ceremonial silk-ribbon%'
+            OR ceremony_note LIKE 'Join us for the ceremonial silk ribbon%'
+            OR ceremony_note = 'We are happy to announce that Kirthika Shivkumar is going to launch our first book.')`,
+    [UPDATED_CEREMONY_NOTE, ts]
+  );
+  await query(
+    `UPDATE launch_ceremony
+     SET chief_guest_name = 'Mrs. Kirthika Shivkumar',
+         updated_at = ?
+     WHERE id = 1
+       AND TRIM(chief_guest_name) IN ('Kirthika Shivkumar', 'Mrs.Kirthika Shivkumar')`,
+    [ts]
+  );
+  const { rows } = await query('SELECT * FROM launch_ceremony WHERE id = 1 LIMIT 1');
+  return rows[0];
 }
 
 async function resolveCeremonyBook(bookId, includePrivate = false) {
@@ -90,33 +87,30 @@ async function resolveCeremonyBook(bookId, includePrivate = false) {
     if (selected) return selected;
   }
 
-  const publishedFirst = await Book.findOne({ status: 'published' })
-    .sort({ publicationDate: 1, createdAt: 1 })
-    .select('_id')
-    .lean();
-  const fallbackDoc =
-    publishedFirst ||
-    (await Book.findOne({})
-      .sort({ publicationDate: 1, createdAt: 1 })
-      .select('_id')
-      .lean());
-
-  if (!fallbackDoc) return null;
-  return getBookWithEditionsById(fallbackDoc._id, includePrivate);
+  const { rows } = await query(
+    `SELECT id FROM books
+     ORDER BY
+       CASE WHEN status = 'published' THEN 0 ELSE 1 END,
+       publication_date ASC,
+       created_at ASC
+     LIMIT 1`
+  );
+  if (!rows[0]) return null;
+  return getBookWithEditionsById(rows[0].id, includePrivate);
 }
 
 function mapCeremonyPayload(row, book) {
   return {
-    eventTitle: row.eventTitle,
-    ceremonyNote: row.ceremonyNote,
-    chiefGuestName: row.chiefGuestName,
-    chiefGuestTitle: row.chiefGuestTitle,
-    chiefGuestPhotoUrl: row.chiefGuestPhotoUrl || '',
-    launchDateTime: row.launchDateTime,
-    bookId: row.bookId || book?._id || null,
-    ribbonCut: Boolean(row.ribbonCut),
-    ribbonCutAt: row.ribbonCutAt || null,
-    updatedAt: row.updatedAt,
+    eventTitle: row.event_title,
+    ceremonyNote: row.ceremony_note,
+    chiefGuestName: row.chief_guest_name,
+    chiefGuestTitle: row.chief_guest_title,
+    chiefGuestPhotoUrl: row.chief_guest_photo_url || '',
+    launchDateTime: row.launch_date_time,
+    bookId: row.book_id || book?._id || null,
+    ribbonCut: Boolean(row.ribbon_cut),
+    ribbonCutAt: row.ribbon_cut_at || null,
+    updatedAt: row.updated_at,
     book: book || null,
     promo: getPromoMediaSummary(),
   };
@@ -126,7 +120,7 @@ export async function getPublicCeremony(req, res, next) {
   try {
     const row = await getOrCreateCeremonyRow();
     // Do not expose the inaugural book on the public site until the ribbon is officially cut
-    const book = row.ribbonCut ? await resolveCeremonyBook(row.bookId, false) : null;
+    const book = row.ribbon_cut ? await resolveCeremonyBook(row.book_id, false) : null;
     return res.json({
       success: true,
       ceremony: mapCeremonyPayload(row, book),
@@ -139,21 +133,25 @@ export async function getPublicCeremony(req, res, next) {
 export async function getAdminCeremony(req, res, next) {
   try {
     const row = await getOrCreateCeremonyRow();
-    const [book, allBooks] = await Promise.all([
-      resolveCeremonyBook(row.bookId, true),
-      Book.find({}).sort({ createdAt: 1 }).lean(),
+    const [book, allBooksRes] = await Promise.all([
+      resolveCeremonyBook(row.book_id, true),
+      query(
+        `SELECT id, title, slug, author, category, status, featured, cover_image_url, publication_date
+         FROM books
+         ORDER BY created_at ASC`
+      ),
     ]);
 
-    const books = allBooks.map((b) => ({
-      _id: b._id,
+    const books = allBooksRes.rows.map((b) => ({
+      _id: b.id,
       title: b.title,
       slug: b.slug,
       author: b.author,
       category: b.category,
       status: b.status,
       featured: Boolean(b.featured),
-      coverImage: { url: b.coverImage?.url || '' },
-      publicationDate: b.publicationDate,
+      coverImage: { url: b.cover_image_url || '' },
+      publicationDate: b.publication_date,
     }));
 
     return res.json({
@@ -183,21 +181,21 @@ export async function updateAdminCeremony(req, res, next) {
     const nextEventTitle =
       eventTitle !== undefined && eventTitle.trim()
         ? eventTitle.trim().slice(0, 200)
-        : current.eventTitle;
+        : current.event_title;
     const nextCeremonyNote =
       ceremonyNote !== undefined
         ? ceremonyNote.trim().slice(0, 1200)
-        : current.ceremonyNote;
+        : current.ceremony_note;
     const nextGuestName =
       chiefGuestName !== undefined && chiefGuestName.trim()
         ? chiefGuestName.trim().slice(0, 120)
-        : current.chiefGuestName;
+        : current.chief_guest_name;
     const nextGuestTitle =
       chiefGuestTitle !== undefined
         ? chiefGuestTitle.trim().slice(0, 160)
-        : current.chiefGuestTitle;
+        : current.chief_guest_title;
 
-    let nextLaunchDate = current.launchDateTime;
+    let nextLaunchDate = current.launch_date_time;
     if (launchDateTime !== undefined && String(launchDateTime).trim() !== '') {
       const parsed = new Date(launchDateTime);
       if (Number.isNaN(parsed.getTime())) {
@@ -209,7 +207,7 @@ export async function updateAdminCeremony(req, res, next) {
       nextLaunchDate = parsed;
     }
 
-    let nextBookId = current.bookId;
+    let nextBookId = current.book_id;
     if (bookId !== undefined) {
       const trimmedBookId = String(bookId).trim();
       if (!trimmedBookId) {
@@ -221,8 +219,10 @@ export async function updateAdminCeremony(req, res, next) {
             message: 'Invalid book selection.',
           });
         }
-        const check = await Book.findById(trimmedBookId).select('_id').lean();
-        if (!check) {
+        const check = await query('SELECT id FROM books WHERE id = ? LIMIT 1', [
+          trimmedBookId,
+        ]);
+        if (!check.rows[0]) {
           return res.status(404).json({
             success: false,
             message: 'Selected inaugural book was not found.',
@@ -232,9 +232,9 @@ export async function updateAdminCeremony(req, res, next) {
       }
     }
 
-    let nextPhotoUrl = current.chiefGuestPhotoUrl;
-    let nextPhotoPublicId = current.chiefGuestPhotoPublicId;
-    const oldPhotoPublicId = current.chiefGuestPhotoPublicId;
+    let nextPhotoUrl = current.chief_guest_photo_url;
+    let nextPhotoPublicId = current.chief_guest_photo_public_id;
+    const oldPhotoPublicId = current.chief_guest_photo_public_id;
     const shouldRemovePhoto =
       String(removeChiefGuestPhoto || '').toLowerCase() === 'true';
 
@@ -247,36 +247,43 @@ export async function updateAdminCeremony(req, res, next) {
       nextPhotoPublicId = '';
     }
 
-    const updatedDoc = await LaunchCeremony.findByIdAndUpdate(
-      1,
-      {
-        $set: {
-          eventTitle: nextEventTitle,
-          ceremonyNote: nextCeremonyNote,
-          chiefGuestName: nextGuestName,
-          chiefGuestTitle: nextGuestTitle,
-          chiefGuestPhotoUrl: nextPhotoUrl,
-          chiefGuestPhotoPublicId: nextPhotoPublicId,
-          launchDateTime: nextLaunchDate,
-          bookId: nextBookId,
-        },
-      },
-      { new: true }
+    const { rows } = await query(
+      `UPDATE launch_ceremony
+       SET event_title = ?,
+           ceremony_note = ?,
+           chief_guest_name = ?,
+           chief_guest_title = ?,
+           chief_guest_photo_url = ?,
+           chief_guest_photo_public_id = ?,
+           launch_date_time = ?,
+           book_id = ?,
+           updated_at = ?
+       WHERE id = 1
+       RETURNING *`,
+      [
+        nextEventTitle,
+        nextCeremonyNote,
+        nextGuestName,
+        nextGuestTitle,
+        nextPhotoUrl,
+        nextPhotoPublicId,
+        nextLaunchDate,
+        nextBookId,
+        nowIso(),
+      ]
     );
 
     if ((newlyUploadedPhoto || shouldRemovePhoto) && oldPhotoPublicId) {
       await deleteStoredAsset(oldPhotoPublicId, 'image');
     }
 
-    const updatedRow =
-      typeof updatedDoc.toObject === 'function' ? updatedDoc.toObject() : updatedDoc;
-
+    const updatedRow = rows[0];
     const [promoGenResult, book] = await Promise.all([
       generatePromoAssetsForCeremony(updatedRow).catch((err) => ({
         regenerated: false,
         error: err?.message,
       })),
-      resolveCeremonyBook(updatedRow.bookId, true),
+      resolveCeremonyBook(updatedRow.book_id, true),
     ]);
 
     return res.json({
@@ -297,34 +304,35 @@ export async function updateAdminCeremony(req, res, next) {
 export async function cutCeremonyRibbon(req, res, next) {
   try {
     const current = await getOrCreateCeremonyRow();
-    const resolvedBook = await resolveCeremonyBook(current.bookId, true);
-    const targetBookId = resolvedBook?._id || current.bookId || null;
+    const resolvedBook = await resolveCeremonyBook(current.book_id, true);
+    const targetBookId = resolvedBook?._id || current.book_id || null;
+    const ts = nowIso();
 
     if (targetBookId) {
-      await Book.findByIdAndUpdate(targetBookId, {
-        $set: {
-          status: 'published',
-          featured: true,
-          publicationDate: current.launchDateTime || new Date(),
-        },
-      });
+      await query(
+        `UPDATE books
+         SET status = 'published',
+             featured = 1,
+             publication_date = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [current.launch_date_time || ts, ts, targetBookId]
+      );
     }
 
-    const updatedDoc = await LaunchCeremony.findByIdAndUpdate(
-      1,
-      {
-        $set: {
-          ribbonCut: true,
-          ribbonCutAt: new Date(),
-          bookId: current.bookId || targetBookId,
-        },
-      },
-      { new: true }
+    const { rows } = await query(
+      `UPDATE launch_ceremony
+       SET ribbon_cut = 1,
+           ribbon_cut_at = ?,
+           book_id = COALESCE(book_id, ?),
+           updated_at = ?
+       WHERE id = 1
+       RETURNING *`,
+      [ts, targetBookId, ts]
     );
 
-    const updatedRow =
-      typeof updatedDoc.toObject === 'function' ? updatedDoc.toObject() : updatedDoc;
-    const book = await resolveCeremonyBook(updatedRow.bookId, true);
+    const updatedRow = rows[0];
+    const book = await resolveCeremonyBook(updatedRow.book_id, true);
 
     return res.json({
       success: true,
@@ -341,21 +349,29 @@ export async function cutCeremonyRibbon(req, res, next) {
 export async function resetCeremonyRibbon(req, res, next) {
   try {
     const current = await getOrCreateCeremonyRow();
-    if (current.bookId) {
-      await Book.findByIdAndUpdate(current.bookId, {
-        $set: { status: 'draft' },
-      });
+    const ts = nowIso();
+    if (current.book_id) {
+      await query(
+        `UPDATE books
+         SET status = 'draft',
+             updated_at = ?
+         WHERE id = ?`,
+        [ts, current.book_id]
+      );
     }
 
-    const updatedDoc = await LaunchCeremony.findByIdAndUpdate(
-      1,
-      { $set: { ribbonCut: false, ribbonCutAt: null } },
-      { new: true }
+    const { rows } = await query(
+      `UPDATE launch_ceremony
+       SET ribbon_cut = 0,
+           ribbon_cut_at = NULL,
+           updated_at = ?
+       WHERE id = 1
+       RETURNING *`,
+      [ts]
     );
 
-    const updatedRow =
-      typeof updatedDoc.toObject === 'function' ? updatedDoc.toObject() : updatedDoc;
-    const book = await resolveCeremonyBook(updatedRow.bookId, true);
+    const updatedRow = rows[0];
+    const book = await resolveCeremonyBook(updatedRow.book_id, true);
 
     return res.json({
       success: true,

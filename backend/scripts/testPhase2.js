@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import bcrypt from 'bcryptjs';
-import { User } from '../models/index.js';
-import { setupTestMongo } from './testDbHelper.js';
+import { generateUuid, query } from '../config/db.js';
+import { setupTestSqlite } from './testDbHelper.js';
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'phase2_test_jwt_secret_key_64_chars';
 process.env.LOGIN_RATE_LIMIT_MAX = '10';
@@ -28,8 +28,8 @@ function cookieHeaderString(cookieMap) {
 }
 
 async function runPhase2Tests() {
-  console.log('--- Phase 2 Authentication & RBAC Verification (MongoDB Atlas) ---');
-  const db = await setupTestMongo();
+  console.log('--- Phase 2 Authentication & RBAC Verification (Turso / SQLite) ---');
+  const db = await setupTestSqlite();
 
   const server = app.listen(0);
   const { port } = server.address();
@@ -38,14 +38,11 @@ async function runPhase2Tests() {
   try {
     const adminPass = 'Admin@Pass123!';
     const adminHash = await bcrypt.hash(adminPass, 10);
-    await User.create({
-      name: 'Nitheesh Yuvaraj',
-      username: 'nitheesh_admin',
-      email: 'admin@nitheeshpublications.test',
-      passwordHash: adminHash,
-      role: 'admin',
-      status: 'active',
-    });
+    await query(
+      `INSERT INTO users (id, name, username, email, password_hash, role, status)
+       VALUES (?, ?, ?, ?, ?, 'admin', 'active')`,
+      [generateUuid(), 'Nitheesh Yuvaraj', 'nitheesh_admin', 'admin@nitheeshpublications.test', adminHash]
+    );
 
     const badReg = await fetch(`${baseUrl}/auth/register`, {
       method: 'POST',

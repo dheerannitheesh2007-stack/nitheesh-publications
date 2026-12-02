@@ -112,7 +112,7 @@ export default function AdminOverviewPage() {
       <AdminPageHeader
         eyebrow={t('brand.name')}
         title={t('admin.overviewTitle')}
-        subtitle="Real-time metrics and publishing analytics directly from MongoDB Atlas"
+        subtitle="Real-time metrics and publishing analytics directly from Turso SQLite"
         icon={LayoutDashboard}
       />
 

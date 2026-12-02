@@ -1,12 +1,5 @@
 import slugify from 'slugify';
-import { isValidUuid } from '../config/db.js';
-import {
-  Book,
-  Download,
-  LaunchCeremony,
-  Like,
-  Review,
-} from '../models/index.js';
+import { generateUuid, isValidUuid, nowIso, query } from '../config/db.js';
 import {
   attachEditionsToBooks,
   getBookWithEditionsById,
@@ -16,18 +9,19 @@ import {
   uploadCoverImage,
   uploadEditionPdf,
 } from '../services/storageService.js';
-import { caseInsensitiveContainsRegex } from '../utils/regex.js';
 
 async function generateUniqueSlug(title, excludeId = null) {
   const base = slugify(title, { lower: true, strict: true }) || 'book';
   let candidate = base;
   let suffix = 1;
   while (true) {
-    const filter = excludeId
-      ? { slug: candidate, _id: { $ne: excludeId } }
-      : { slug: candidate };
-    const existing = await Book.findOne(filter).select('_id').lean();
-    if (!existing) return candidate;
+    const { rows } = excludeId
+      ? await query('SELECT id FROM books WHERE slug = ? AND id <> ? LIMIT 1', [
+          candidate,
+          excludeId,
+        ])
+      : await query('SELECT id FROM books WHERE slug = ? LIMIT 1', [candidate]);
+    if (rows.length === 0) return candidate;
     suffix += 1;
     candidate = `${base}-${suffix}`;
   }
@@ -37,12 +31,6 @@ function parseBoolean(val, defaultValue = false) {
   if (typeof val === 'boolean') return val;
   if (typeof val === 'string') return val.toLowerCase() === 'true';
   return defaultValue;
-}
-
-function mergeEdition(editions = [], newEdition) {
-  const filtered = (editions || []).filter((e) => e.language !== newEdition.language);
-  filtered.push(newEdition);
-  return filtered;
 }
 
 export async function listAdminBooks(req, res, next) {
@@ -56,35 +44,50 @@ export async function listAdminBooks(req, res, next) {
       limit = '20',
     } = req.query;
 
-    const filter = {};
+    const conditions = [];
+    const params = [];
+
     if (status && ['draft', 'published', 'unpublished'].includes(status)) {
-      filter.status = status;
+      params.push(status);
+      conditions.push(`b.status = ?`);
     }
     if (category) {
-      filter.category = category;
+      params.push(category);
+      conditions.push(`b.category = ?`);
     }
     if (language && ['English', 'Tamil'].includes(language)) {
-      filter['editions.language'] = language;
+      params.push(language);
+      conditions.push(
+        `b.id IN (SELECT book_id FROM book_editions WHERE language = ?)`
+      );
     }
     if (search.trim()) {
-      const rx = caseInsensitiveContainsRegex(search);
-      filter.$or = [{ title: rx }, { author: rx }];
+      const pattern = `%${search.trim().toLowerCase()}%`;
+      params.push(pattern, pattern);
+      conditions.push(`(LOWER(b.title) LIKE ? OR LOWER(b.author) LIKE ?)`);
     }
+
+    const whereClause =
+      conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     const pageNum = Math.max(1, Number(page) || 1);
     const limitNum = Math.min(100, Math.max(1, Number(limit) || 20));
     const offset = (pageNum - 1) * limitNum;
 
-    const [total, docs] = await Promise.all([
-      Book.countDocuments(filter),
-      Book.find(filter)
-        .sort({ createdAt: -1 })
-        .skip(offset)
-        .limit(limitNum)
-        .lean(),
-    ]);
+    const countRes = await query(
+      `SELECT COUNT(*) AS total FROM books b ${whereClause}`,
+      params
+    );
+    const total = Number(countRes.rows[0]?.total || 0);
 
-    const books = await attachEditionsToBooks(docs, true);
+    const { rows } = await query(
+      `SELECT b.* FROM books b ${whereClause}
+       ORDER BY b.created_at DESC
+       LIMIT ? OFFSET ?`,
+      [...params, limitNum, offset]
+    );
+
+    const books = await attachEditionsToBooks(rows, true);
 
     return res.json({
       success: true,
@@ -137,21 +140,51 @@ export async function createBook(req, res, next) {
 
     const slug = await generateUniqueSlug(title);
     const pubDate = publicationDate ? new Date(publicationDate) : new Date();
+    const bookId = generateUuid();
+    const ts = nowIso();
 
-    const created = await Book.create({
-      title: title.trim(),
-      slug,
-      author: author.trim(),
-      description: description.trim(),
-      category: category.trim(),
-      coverImage,
-      editions: editionsToInsert,
-      publicationDate: pubDate,
-      status,
-      featured: parseBoolean(featured, false),
-    });
+    await query(
+      `INSERT INTO books
+        (id, title, slug, author, description, category, cover_image_url, cover_image_public_id,
+         publication_date, status, featured, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        bookId,
+        title.trim(),
+        slug,
+        author.trim(),
+        description.trim(),
+        category.trim(),
+        coverImage.url,
+        coverImage.publicId,
+        pubDate,
+        status,
+        parseBoolean(featured, false),
+        ts,
+        ts,
+      ]
+    );
 
-    const book = await getBookWithEditionsById(created._id, true);
+    for (const ed of editionsToInsert) {
+      await query(
+        `INSERT INTO book_editions
+          (id, book_id, language, file_url, public_id, file_size, file_format, original_name, uploaded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          generateUuid(),
+          bookId,
+          ed.language,
+          ed.fileUrl,
+          ed.publicId,
+          ed.fileSize,
+          ed.fileFormat,
+          ed.originalName,
+          ed.uploadedAt,
+        ]
+      );
+    }
+
+    const book = await getBookWithEditionsById(bookId, true);
 
     return res.status(201).json({
       success: true,
@@ -174,7 +207,10 @@ export async function updateBook(req, res, next) {
       return res.status(404).json({ success: false, message: 'Book not found.' });
     }
 
-    const current = await Book.findById(req.params.id).lean();
+    const found = await query('SELECT * FROM books WHERE id = ? LIMIT 1', [
+      req.params.id,
+    ]);
+    const current = found.rows[0];
     if (!current) {
       return res.status(404).json({ success: false, message: 'Book not found.' });
     }
@@ -185,7 +221,7 @@ export async function updateBook(req, res, next) {
     const nextTitle = title !== undefined ? title.trim() : current.title;
     const nextSlug =
       title !== undefined && nextTitle !== current.title
-        ? await generateUniqueSlug(nextTitle, current._id)
+        ? await generateUniqueSlug(nextTitle, current.id)
         : current.slug;
     const nextAuthor = author !== undefined ? author.trim() : current.author;
     const nextDesc =
@@ -194,28 +230,47 @@ export async function updateBook(req, res, next) {
     const nextPubDate =
       publicationDate !== undefined && publicationDate !== ''
         ? new Date(publicationDate)
-        : current.publicationDate;
+        : current.publication_date;
     const nextStatus = status !== undefined ? status : current.status;
     const nextFeatured =
       featured !== undefined
-        ? parseBoolean(featured, current.featured)
-        : current.featured;
+        ? parseBoolean(featured, Boolean(current.featured))
+        : Boolean(current.featured);
 
-    let nextCover = {
-      url: current.coverImage?.url || '',
-      publicId: current.coverImage?.publicId || '',
-    };
-    const oldCoverPublicId = nextCover.publicId;
+    let nextCoverUrl = current.cover_image_url;
+    let nextCoverPublicId = current.cover_image_public_id;
+    const oldCoverPublicId = current.cover_image_public_id;
 
     const files = req.files || {};
     if (files.coverImage?.[0]) {
       newCover = await uploadCoverImage(files.coverImage[0]);
-      nextCover = { url: newCover.url, publicId: newCover.publicId };
+      nextCoverUrl = newCover.url;
+      nextCoverPublicId = newCover.publicId;
     }
 
-    let nextEditions = [...(current.editions || [])];
-    const replacedOldEditions = [];
+    await query(
+      `UPDATE books
+       SET title = ?, slug = ?, author = ?, description = ?, category = ?,
+           cover_image_url = ?, cover_image_public_id = ?,
+           publication_date = ?, status = ?, featured = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        nextTitle,
+        nextSlug,
+        nextAuthor,
+        nextDesc,
+        nextCategory,
+        nextCoverUrl,
+        nextCoverPublicId,
+        nextPubDate,
+        nextStatus,
+        nextFeatured,
+        nowIso(),
+        current.id,
+      ]
+    );
 
+    const replacedOldEditions = [];
     for (const [field, lang] of [
       ['englishPdf', 'English'],
       ['tamilPdf', 'Tamil'],
@@ -224,28 +279,40 @@ export async function updateBook(req, res, next) {
         const uploaded = await uploadEditionPdf(files[field][0], lang);
         uploadedEditions.push(uploaded.publicId);
 
-        const existingEd = nextEditions.find((e) => e.language === lang);
-        if (existingEd?.publicId) {
-          replacedOldEditions.push(existingEd.publicId);
+        const existingEd = await query(
+          'SELECT public_id FROM book_editions WHERE book_id = ? AND language = ? LIMIT 1',
+          [current.id, lang]
+        );
+        if (existingEd.rows[0]?.public_id) {
+          replacedOldEditions.push(existingEd.rows[0].public_id);
         }
-        nextEditions = mergeEdition(nextEditions, uploaded);
+
+        await query(
+          `INSERT INTO book_editions
+            (id, book_id, language, file_url, public_id, file_size, file_format, original_name, uploaded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (book_id, language)
+           DO UPDATE SET
+             file_url = excluded.file_url,
+             public_id = excluded.public_id,
+             file_size = excluded.file_size,
+             file_format = excluded.file_format,
+             original_name = excluded.original_name,
+             uploaded_at = excluded.uploaded_at`,
+          [
+            generateUuid(),
+            current.id,
+            lang,
+            uploaded.fileUrl,
+            uploaded.publicId,
+            uploaded.fileSize,
+            uploaded.fileFormat,
+            uploaded.originalName,
+            uploaded.uploadedAt,
+          ]
+        );
       }
     }
-
-    await Book.findByIdAndUpdate(current._id, {
-      $set: {
-        title: nextTitle,
-        slug: nextSlug,
-        author: nextAuthor,
-        description: nextDesc,
-        category: nextCategory,
-        coverImage: nextCover,
-        editions: nextEditions,
-        publicationDate: nextPubDate,
-        status: nextStatus,
-        featured: nextFeatured,
-      },
-    });
 
     if (newCover && oldCoverPublicId) {
       await deleteStoredAsset(oldCoverPublicId, 'image');
@@ -254,7 +321,7 @@ export async function updateBook(req, res, next) {
       await deleteStoredAsset(oldPubId, 'raw');
     }
 
-    const book = await getBookWithEditionsById(current._id, true);
+    const book = await getBookWithEditionsById(current.id, true);
 
     return res.json({
       success: true,
@@ -285,12 +352,11 @@ export async function updateBookStatus(req, res, next) {
       });
     }
 
-    const updated = await Book.findByIdAndUpdate(
-      req.params.id,
-      { $set: { status } },
-      { new: true }
+    const { rows } = await query(
+      `UPDATE books SET status = ?, updated_at = ? WHERE id = ? RETURNING id`,
+      [status, nowIso(), req.params.id]
     );
-    if (!updated) {
+    if (!rows[0]) {
       return res.status(404).json({ success: false, message: 'Book not found.' });
     }
 
@@ -325,20 +391,45 @@ export async function upsertBookEdition(req, res, next) {
       });
     }
 
-    const current = await Book.findById(req.params.id).lean();
-    if (!current) {
+    const bookCheck = await query('SELECT id FROM books WHERE id = ? LIMIT 1', [
+      req.params.id,
+    ]);
+    if (!bookCheck.rows[0]) {
       return res.status(404).json({ success: false, message: 'Book not found.' });
     }
 
     uploadedEdition = await uploadEditionPdf(req.file, language);
 
-    const existingEd = (current.editions || []).find((e) => e.language === language);
-    const oldPublicId = existingEd?.publicId || '';
-    const nextEditions = mergeEdition(current.editions, uploadedEdition);
+    const existingEd = await query(
+      'SELECT public_id FROM book_editions WHERE book_id = ? AND language = ? LIMIT 1',
+      [req.params.id, language]
+    );
+    const oldPublicId = existingEd.rows[0]?.public_id || '';
 
-    await Book.findByIdAndUpdate(current._id, {
-      $set: { editions: nextEditions },
-    });
+    await query(
+      `INSERT INTO book_editions
+        (id, book_id, language, file_url, public_id, file_size, file_format, original_name, uploaded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (book_id, language)
+       DO UPDATE SET
+         file_url = excluded.file_url,
+         public_id = excluded.public_id,
+         file_size = excluded.file_size,
+         file_format = excluded.file_format,
+         original_name = excluded.original_name,
+         uploaded_at = excluded.uploaded_at`,
+      [
+        generateUuid(),
+        req.params.id,
+        language,
+        uploadedEdition.fileUrl,
+        uploadedEdition.publicId,
+        uploadedEdition.fileSize,
+        uploadedEdition.fileFormat,
+        uploadedEdition.originalName,
+        uploadedEdition.uploadedAt,
+      ]
+    );
 
     if (oldPublicId) {
       await deleteStoredAsset(oldPublicId, 'raw');
@@ -375,26 +466,27 @@ export async function removeBookEdition(req, res, next) {
       });
     }
 
-    const current = await Book.findById(req.params.id).lean();
-    if (!current) {
+    const bookCheck = await query('SELECT id FROM books WHERE id = ? LIMIT 1', [
+      req.params.id,
+    ]);
+    if (!bookCheck.rows[0]) {
       return res.status(404).json({ success: false, message: 'Book not found.' });
     }
 
-    const existingEd = (current.editions || []).find((e) => e.language === language);
-    if (!existingEd) {
+    const deleted = await query(
+      'DELETE FROM book_editions WHERE book_id = ? AND language = ? RETURNING public_id',
+      [req.params.id, language]
+    );
+
+    if (!deleted.rows[0]) {
       return res.status(404).json({
         success: false,
         message: `${language} edition does not exist for this book.`,
       });
     }
 
-    const nextEditions = (current.editions || []).filter((e) => e.language !== language);
-    await Book.findByIdAndUpdate(current._id, {
-      $set: { editions: nextEditions },
-    });
-
-    if (existingEd.publicId) {
-      await deleteStoredAsset(existingEd.publicId, 'raw');
+    if (deleted.rows[0].public_id) {
+      await deleteStoredAsset(deleted.rows[0].public_id, 'raw');
     }
 
     const book = await getBookWithEditionsById(req.params.id, true);
@@ -415,25 +507,25 @@ export async function deleteBook(req, res, next) {
       return res.status(404).json({ success: false, message: 'Book not found.' });
     }
 
-    const bookDoc = await Book.findById(req.params.id).lean();
-    if (!bookDoc) {
+    const bookRes = await query(
+      'SELECT id, cover_image_public_id FROM books WHERE id = ? LIMIT 1',
+      [req.params.id]
+    );
+    const bookRow = bookRes.rows[0];
+    if (!bookRow) {
       return res.status(404).json({ success: false, message: 'Book not found.' });
     }
 
-    const editionPublicIds = (bookDoc.editions || [])
-      .map((e) => e.publicId)
-      .filter(Boolean);
+    const edRes = await query(
+      'SELECT public_id FROM book_editions WHERE book_id = ?',
+      [bookRow.id]
+    );
+    const editionPublicIds = edRes.rows.map((r) => r.public_id).filter(Boolean);
 
-    await Promise.all([
-      Book.findByIdAndDelete(bookDoc._id),
-      Review.deleteMany({ bookId: bookDoc._id }),
-      Like.deleteMany({ bookId: bookDoc._id }),
-      Download.deleteMany({ bookId: bookDoc._id }),
-      LaunchCeremony.updateMany({ bookId: bookDoc._id }, { $set: { bookId: null } }),
-    ]);
+    await query('DELETE FROM books WHERE id = ?', [bookRow.id]);
 
-    if (bookDoc.coverImage?.publicId) {
-      await deleteStoredAsset(bookDoc.coverImage.publicId, 'image');
+    if (bookRow.cover_image_public_id) {
+      await deleteStoredAsset(bookRow.cover_image_public_id, 'image');
     }
     for (const pubId of editionPublicIds) {
       await deleteStoredAsset(pubId, 'raw');

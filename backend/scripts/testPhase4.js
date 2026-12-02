@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { Book, Enquiry, User } from '../models/index.js';
+import { generateUuid, query } from '../config/db.js';
 import { ensureDefaultCategories } from '../services/categorySeedService.js';
-import { setupTestMongo } from './testDbHelper.js';
+import { setupTestSqlite } from './testDbHelper.js';
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'phase4_test_jwt_secret';
 
 const { default: app } = await import('../server.js');
 
 async function runPhase4Tests() {
-  console.log('--- Phase 4 Public Reader Website API Verification (MongoDB Atlas) ---');
-  const db = await setupTestMongo();
+  console.log('--- Phase 4 Public Reader Website API Verification (Turso / SQLite) ---');
+  const db = await setupTestSqlite();
   await ensureDefaultCategories();
 
   const server = app.listen(0);
@@ -17,47 +17,40 @@ async function runPhase4Tests() {
   const baseUrl = `http://127.0.0.1:${port}/api`;
 
   try {
-    const pubBook = await Book.create({
-      title: 'SHE IS HER OWN REVOLUTION',
-      slug: 'she-is-her-own-revolution',
-      author: 'Nitheesh Yuvaraj',
-      description: 'Empowering stories and ideas.',
-      category: 'Women Empowerment',
-      status: 'published',
-      featured: true,
-      downloadCount: 25,
-      averageRating: 4.8,
-      reviewCount: 5,
-      editions: [
-        {
-          language: 'English',
-          fileUrl: 'https://private.cloudinary.test/secret-english.pdf',
-          publicId: 'secret/english',
-          fileSize: 102400,
-          fileFormat: 'pdf',
-        },
-      ],
-    });
+    const pubId = generateUuid();
+    const pubRes = await query(
+      `INSERT INTO books (id, title, slug, author, description, category, status, featured, download_count, average_rating, review_count)
+       VALUES (?, ?, ?, ?, ?, ?, 'published', 1, 25, 4.8, 5)
+       RETURNING *`,
+      [
+        pubId,
+        'SHE IS HER OWN REVOLUTION',
+        'she-is-her-own-revolution',
+        'Nitheesh Yuvaraj',
+        'Empowering stories and ideas.',
+        'Women Empowerment',
+      ]
+    );
+    const pubBook = pubRes.rows[0];
 
-    const draftBook = await Book.create({
-      title: 'Hidden Draft Work',
-      slug: 'hidden-draft-work',
-      author: 'Author Two',
-      description: 'Should not appear publicly.',
-      category: 'Education',
-      status: 'draft',
-      featured: true,
-    });
-    const draftBookId = draftBook._id;
+    await query(
+      `INSERT INTO book_editions (id, book_id, language, file_url, public_id, file_size, file_format)
+       VALUES (?, ?, 'English', 'https://private.cloudinary.test/secret-english.pdf', 'secret/english', 102400, 'pdf')`,
+      [generateUuid(), pubBook.id]
+    );
 
-    await User.create({
-      name: 'Reader One',
-      mobile: '9876501234',
-      district: 'Chennai',
-      state: 'Tamil Nadu',
-      passwordHash: 'hash',
-      role: 'reader',
-    });
+    const draftBookId = generateUuid();
+    await query(
+      `INSERT INTO books (id, title, slug, author, description, category, status, featured)
+       VALUES (?, ?, ?, ?, ?, ?, 'draft', 1)`,
+      [draftBookId, 'Hidden Draft Work', 'hidden-draft-work', 'Author Two', 'Should not appear publicly.', 'Education']
+    );
+
+    await query(
+      `INSERT INTO users (id, name, mobile, district, state, password_hash, role)
+       VALUES (?, ?, ?, ?, ?, 'hash', 'reader')`,
+      [generateUuid(), 'Reader One', '9876501234', 'Chennai', 'Tamil Nadu']
+    );
 
     const listRes = await fetch(`${baseUrl}/books?language=English&sort=most_downloaded`);
     assert.equal(listRes.status, 200);
@@ -88,7 +81,7 @@ async function runPhase4Tests() {
     assert.equal(statsBody.stats.totalPublishedBooks, 1);
     assert.equal(statsBody.stats.totalRegisteredReaders, 1);
     assert.equal(statsBody.stats.activeVisitors, 1);
-    console.log('✓ Active visitor heartbeat and real MongoDB stats verified.');
+    console.log('✓ Active visitor heartbeat and real SQLite stats verified.');
 
     const badEnq = await fetch(`${baseUrl}/enquiries`, {
       method: 'POST',
@@ -109,8 +102,8 @@ async function runPhase4Tests() {
       }),
     });
     assert.equal(goodEnq.status, 201);
-    const enqCount = await Enquiry.countDocuments();
-    assert.equal(enqCount, 1);
+    const enqCount = await query('SELECT COUNT(*) AS cnt FROM enquiries');
+    assert.equal(Number(enqCount.rows[0].cnt), 1);
     console.log('✓ Contact enquiry validation and persistence verified.');
   } finally {
     await new Promise((resolve) => server.close(resolve));
